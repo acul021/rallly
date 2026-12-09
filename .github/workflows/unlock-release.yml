@@ -1,0 +1,215 @@
+# [unlocked] Fork workflow, not upstream code. See UNLOCKED.md.
+#
+# Watches the upstream repository for a new release. For each one it rebases
+# the fork's patch commits (everything on main above the upstream tag main
+# sits on) onto the new release tag, runs the checks, and publishes:
+#   - main, force-updated to <release tag> + patch commits
+#   - an annotated tag unlocked-<release tag>
+#   - a GitHub release with the patch as a .patch file (AGPL-3.0 source offer)
+#
+# The tag prefix is "unlocked-" on purpose: upstream workflows react to "v*"
+# tags (Docker Hub push, production deploy) and must not run in the fork.
+#
+# Pushes over SSH with the deploy key in the secret UNLOCK_DEPLOY_KEY (deploy
+# key with write access, Settings > Deploy keys). GITHUB_TOKEN cannot push:
+# upstream release commits touch .github/workflows, and GitHub refuses such
+# pushes from GITHUB_TOKEN. Deploy keys are exempt from that rule. The release
+# itself is created with GITHUB_TOKEN.
+name: Unlock upstream release
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream tag to build (empty means the latest upstream release)
+        required: false
+
+concurrency:
+  group: unlock-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM_REPO: lukevella/rallly
+
+jobs:
+  resolve:
+    name: Resolve upstream release
+    if: github.repository != 'lukevella/rallly'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      skip: ${{ steps.resolve.outputs.skip }}
+    steps:
+      - id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag="${INPUT_TAG:-$(gh api "repos/$UPSTREAM_REPO/releases/latest" --jq .tag_name)}"
+
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Unexpected upstream tag: $tag"
+            exit 1
+          fi
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+          # The release is the last thing a run publishes, so it marks a
+          # finished run. A tag without a release means the run broke halfway.
+          if gh release view "unlocked-$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release unlocked-$tag already exists, nothing to do."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "New upstream release: $tag"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  unlock:
+    name: Rebase, test and publish
+    needs: resolve
+    if: needs.resolve.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      UNLOCKED: unlocked-${{ needs.resolve.outputs.tag }}
+    steps:
+      # A missing secret expands to an empty string, and checkout then falls
+      # back to GITHUB_TOKEN, which fails much later at the push.
+      - name: Check deploy key
+        env:
+          UNLOCK_DEPLOY_KEY: ${{ secrets.UNLOCK_DEPLOY_KEY }}
+        run: |
+          if [ -z "$UNLOCK_DEPLOY_KEY" ]; then
+            echo "::error::Repository secret UNLOCK_DEPLOY_KEY is not set. It holds the private half of a deploy key with write access (Settings > Deploy keys)."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          ssh-key: ${{ secrets.UNLOCK_DEPLOY_KEY }}
+
+      - name: Rebase patch commits onto the release
+        id: rebase
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream "https://github.com/$UPSTREAM_REPO.git"
+          git fetch --no-tags upstream '+refs/tags/v*:refs/tags/v*'
+
+          old_head=$(git rev-parse HEAD)
+          base=$(git describe --tags --abbrev=0 --match 'v*' HEAD)
+          echo "old_head=$old_head" >> "$GITHUB_OUTPUT"
+
+          echo "main sits on $base. Patch commits:"
+          git log --oneline "$base..HEAD"
+
+          if ! git rebase --onto "$TAG" "$base" main; then
+            git status
+            git diff --name-only --diff-filter=U
+            git rebase --abort
+            echo "::error::The patch does not apply cleanly to $TAG. Rebase main by hand."
+            exit 1
+          fi
+
+          echo "main now sits on $TAG:"
+          git log --oneline "$TAG..HEAD"
+
+      - uses: ./.github/actions/setup-node
+      - uses: ./.github/actions/pnpm-install
+
+      - name: Generate Prisma Client
+        run: pnpm db:generate
+
+      - name: Check license consumers
+        run: .github/unlock/check-license-consumers.sh
+
+      - name: Check types
+        run: pnpm type-check
+
+      - name: Check linting rules
+        run: pnpm turbo check
+
+      - name: Check feature folder structure
+        run: pnpm check:structure
+
+      - name: Run unit tests
+        run: pnpm test:unit
+
+      - name: Publish main, tag and patch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OLD_HEAD: ${{ steps.rebase.outputs.old_head }}
+        run: |
+          patch_file="rallly-$UNLOCKED.patch"
+          git format-patch --stdout "$TAG..main" > "$patch_file"
+
+          git push --force-with-lease="main:$OLD_HEAD" origin main
+
+          # A run that broke after pushing the tag left it in place. Keep it.
+          if git ls-remote --exit-code --tags origin "refs/tags/$UNLOCKED" >/dev/null; then
+            echo "Tag $UNLOCKED already exists, keeping it."
+          else
+            git tag -a "$UNLOCKED" -m "Rallly $TAG with the unlock patch (AGPL-3.0)"
+            git push origin "$UNLOCKED"
+          fi
+
+          {
+            echo "Rallly [$TAG](https://github.com/$UPSTREAM_REPO/releases/tag/$TAG) with the unlock patch applied."
+            echo
+            echo "This is a modified version of Rallly, published under the GNU AGPL-3.0."
+            echo "What the patch changes and why: [UNLOCKED.md](https://github.com/$GITHUB_REPOSITORY/blob/$UNLOCKED/UNLOCKED.md)."
+            echo
+            echo "\`$patch_file\` holds every change against upstream $TAG. Apply it with \`git am\`."
+            echo
+            echo "Patch commits:"
+            echo
+            git log --format='- %s' "$TAG..main"
+          } > release-notes.md
+
+          # gh would pick the "upstream" remote added above, so name the fork.
+          gh release create "$UNLOCKED" "$patch_file" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "Rallly $TAG (unlocked)" \
+            --notes-file release-notes.md
+
+  report:
+    name: Report failure
+    needs: [resolve, unlock]
+    if: failure() && needs.resolve.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Unlock patch failed for $TAG"
+
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --search "\"$title\" in:title" --json number --jq '.[0].number')
+
+          body="The unlock workflow could not publish $TAG. Nothing was pushed.
+
+          Run: $RUN_URL
+
+          Either the patch commits conflict with the release, or a check failed after the rebase. Rebase main onto $TAG by hand, fix it, push main, then run the workflow again."
+
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "Failed again: $RUN_URL"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi
