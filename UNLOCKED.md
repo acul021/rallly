@@ -26,6 +26,14 @@ Cloud-hosted behavior (Stripe billing) is unchanged. Every changed line is marke
 
 If the patch conflicts or a check fails, nothing is pushed and the workflow opens an issue.
 
+Each `unlocked-vX.Y.Z` tag triggers `.github/workflows/unlock-image.yml`, which builds the container image from that tag for amd64 and arm64:
+
+```
+docker pull ghcr.io/acul021/rallly:4.17.2
+```
+
+The image tag is the plain upstream version. The newest release also moves `4.17`, `4` and `latest`. The image runs like the upstream image, so the [self-hosting docs](https://support.rallly.co/self-hosting) apply; add `UNLOCK_WHITE_LABEL=true` to its environment for white label.
+
 `check-license-consumers.sh` fails when upstream adds a file that reads license data directly. Such a file could bring a limit back without any test noticing. Read it, patch it if needed, and update `.github/unlock/license-consumers.txt`.
 
 ## Running it as a service
