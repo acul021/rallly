@@ -40,3 +40,36 @@ export const generateLicenseKey = ({ version }: { version?: number }) => {
   const checksum = calculateChecksum(license);
   return `${license}-${checksum}`;
 };
+
+/**
+ * [unlocked] Fork patch, not upstream code. See UNLOCKED.md at the repo root.
+ *
+ * A self-hosted instance needs no license key: every seat limit is lifted.
+ * White label stays opt-in through UNLOCK_WHITE_LABEL, because turning it on
+ * takes per-space branding away from spaces.
+ */
+export const UNLOCKED_LICENSE_KEY = "UNLOCKED";
+
+export function unlockInstanceLicense(
+  license: {
+    licenseKey: string;
+    licenseeName: string | null;
+    licenseeEmail: string | null;
+    issuedAt: Date;
+    expiresAt: Date | null;
+    type: "PLUS" | "ORGANIZATION" | "ENTERPRISE";
+    whiteLabelAddon: boolean;
+  } | null,
+  { whiteLabel }: { whiteLabel: boolean },
+) {
+  return {
+    licenseKey: license?.licenseKey ?? UNLOCKED_LICENSE_KEY,
+    licenseeName: license?.licenseeName ?? null,
+    licenseeEmail: license?.licenseeEmail ?? null,
+    issuedAt: license?.issuedAt ?? null,
+    expiresAt: null,
+    seats: Number.POSITIVE_INFINITY,
+    type: "ENTERPRISE" as const,
+    whiteLabelAddon: whiteLabel || (license?.whiteLabelAddon ?? false),
+  };
+}

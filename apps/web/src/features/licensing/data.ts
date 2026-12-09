@@ -7,6 +7,7 @@ import {
   DEFAULT_SEAT_LIMIT,
   INSTANCE_LICENSE_TAG,
 } from "@/features/licensing/constants";
+import { unlockInstanceLicense } from "@/features/licensing/utils";
 import { isSelfHosted } from "@/lib/constants";
 
 export function getInstanceLicense() {
@@ -32,22 +33,10 @@ export const loadInstanceLicense = cache(async () => {
 
   const license = await cached_getInstanceLicense();
 
-  if (!license) {
-    return null;
-  }
-
-  return {
-    licenseKey: license.licenseKey,
-    licenseeName: license.licenseeName,
-    licenseeEmail: license.licenseeEmail,
-    issuedAt: license.issuedAt,
-    expiresAt: license.expiresAt,
-    seats:
-      license.seats ??
-      (license.type === "ENTERPRISE" ? Number.POSITIVE_INFINITY : 1),
-    type: license.type,
-    whiteLabelAddon: license.whiteLabelAddon,
-  };
+  // [unlocked] Fork patch: no seat limits, white label via UNLOCK_WHITE_LABEL
+  return unlockInstanceLicense(license, {
+    whiteLabel: process.env.UNLOCK_WHITE_LABEL === "true",
+  });
 });
 
 export const getUserLimit = async () => {
