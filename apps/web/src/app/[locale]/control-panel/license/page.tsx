@@ -138,7 +138,12 @@ export default async function LicensePage() {
                       </FieldTitle>
                     </FieldContent>
                     <div className="font-mono text-sm">
-                      <Time value={license.issuedAt} preset="date" />
+                      {/* [unlocked] no purchase date without a real license */}
+                      {license.issuedAt ? (
+                        <Time value={license.issuedAt} preset="date" />
+                      ) : (
+                        "-"
+                      )}
                     </div>
                   </Field>
                 </FieldGroup>
